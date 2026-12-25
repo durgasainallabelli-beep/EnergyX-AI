@@ -1,0 +1,38 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {DatabaseSync} from 'node:sqlite';
+import {handle} from '../worker/index.js';
+const origin='https://energy.example';
+function fixture(){
+ const db=new DatabaseSync(':memory:');
+ db.exec(readFileSync(new URL('../drizzle/0000_personal_energy.sql',import.meta.url),'utf8'));
+ db.exec("INSERT INTO profiles VALUES('A',9,2000,.6); INSERT INTO device_entries VALUES('00000000-0000-0000-0000-000000000001','A','Legacy fan',65,4,1,'2026-12-25','manual',1); INSERT INTO device_entries VALUES('00000000-0000-0000-0000-000000000002','B','Private TV',100,3,1,'2026-12-25','manual',2)");
+ db.exec(readFileSync(new URL('../drizzle/0001_properties.sql',import.meta.url),'utf8'));
+ const DB={prepare(sql){return {bind(...args){const stmt=db.prepare(sql);return {first:async()=>stmt.get(...args)||null,all:async()=>({results:stmt.all(...args)}),run:async()=>({meta:{changes:Number(stmt.run(...args).changes)}})}}}},async batch(stmts){db.exec('BEGIN');try{const r=await Promise.all(stmts.map(s=>s.run()));db.exec('COMMIT');return r}catch(e){db.exec('ROLLBACK');throw e}}};
+ const req=async(user,path,method='GET',data)=>{const r=await handle(new Request(origin+'/api/'+path,{method,headers:{'oai-authenticated-user-id':user,origin,'content-type':'application/json'},body:data===undefined?undefined:JSON.stringify(data)}),{DB});return {status:r.status,body:await r.json()}};
+ return {db,req};
+}
+const building={name:'Office',kind:'Office',tariff:12,budget:3500,emission:.8};
+const entry={name:'Computer',watts:150,hours:6,qty:1,day:'2026-12-25',source:'manual'};
+test('additive migration preserves legacy logs and default property settings',async()=>{const {db,req}=fixture();const {body}=await req('A','workspace');assert.equal(body.entries[0].property_id,'default');assert.equal(body.entries[0].name,'Legacy fan');assert.deepEqual(body.properties[0],{id:'default',name:'My home',kind:'Home',tariff:9,budget:2000,emission:.6});db.close()});
+test('property CRUD, separate settings and account isolation with migrated SQLite',async()=>{const {db,req}=fixture();const created=await req('A','properties','POST',building);assert.equal(created.status,201);const property=created.body.property.id;
+ assert.equal((await req('B','entries','POST',{...entry,property_id:property})).status,409);
+ assert.equal((await req('B','properties/'+property,'PUT',{...building,name:'Hijack'})).status,404);
+ assert.equal((await req('B','settings','PUT',{...building,property_id:property})).status,404);
+ assert.equal((await req('B','properties/'+property,'DELETE')).status,409);
+ const added=await req('A','entries','POST',{...entry,property_id:property});assert.equal(added.status,201);assert.equal(added.body.entry.property_id,property);
+ assert.equal((await req('A','properties/'+property,'DELETE')).status,409);
+ assert.equal((await req('A','settings','PUT',{...building,tariff:14,property_id:property})).status,200);
+ const a=(await req('A','workspace')).body,b=(await req('B','workspace')).body;
+ assert.equal(a.properties.find(p=>p.id===property).tariff,14);assert.equal(a.properties[0].tariff,9);
+ assert.equal(a.entries.filter(e=>e.property_id===property).length,1);assert.equal(b.properties.length,1);assert.equal(b.entries.length,1);assert.equal(b.entries[0].name,'Private TV');
+ assert.equal((await req('A','properties/'+property,'PUT',{...building,name:'Studio'})).status,200);
+ assert.equal((await req('A','entries/'+added.body.entry.id,'DELETE')).status,200);
+ assert.equal((await req('A','properties/'+property,'DELETE')).status,200);assert.equal((await req('A','properties/default','DELETE')).status,400);db.close()});
+test('account export and confirmed reset are scoped to the signed-in account',async()=>{const {db,req}=fixture();await req('A','properties','POST',building);
+ const exported=await req('A','account/export');assert.equal(exported.status,200);assert.equal(exported.body.properties.length,2);assert.equal(exported.body.entries.length,1);assert.equal(exported.body.entries[0].name,'Legacy fan');
+ assert.equal((await req('A','account/data','DELETE',{confirmation:'no'})).status,400);assert.equal((await req('A','workspace')).body.entries.length,1);
+ assert.equal((await req('A','account/data','DELETE',{confirmation:'DELETE MY DATA'})).status,200);
+ const a=(await req('A','workspace')).body,b=(await req('B','workspace')).body;assert.equal(a.entries.length,0);assert.equal(a.properties.length,1);assert.equal(a.settings.tariff,8);assert.equal(b.entries.length,1);db.close()});
+test('property input validation and property capacity',async()=>{const {db,req}=fixture();assert.equal((await req('A','properties','POST',{...building,name:' '})).status,400);for(let i=0;i<19;i++)assert.equal((await req('A','properties','POST',{...building,name:'Property '+i})).status,201);assert.equal((await req('A','properties','POST',building)).status,409);db.close()});

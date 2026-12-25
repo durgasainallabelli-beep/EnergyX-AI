@@ -1,0 +1,6 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {rooms,frame,history,totals,categoryTotals,detect,savings,forecast,evaluate,sum,csv} from '../src/engine.js';
+test('deterministic simulation, 30 days, room totals',()=>{let a=history(730);assert.equal(a.length,720);assert.equal(a[0].length,9);assert.deepEqual(a,history(730));assert.ok(Math.abs(sum(totals(a))-sum(categoryTotals(a)))<1)});
+test('lab anomaly and occupancy anomaly',()=>{let h=history(730);assert.ok(detect(frame(730,'spike'),h).some(a=>a.room==='lab'));assert.ok(detect(frame(730,'idle'),h).some(a=>a.room==='classroom'));assert.equal(detect(frame(730),h).length,0)});
+test('forecast and chronological evaluation',()=>{let days=Array.from({length:30},(_,i)=>10+i%7);assert.deepEqual(forecast(days,7),days.slice(-7));assert.equal(evaluate(days).mae,0)});
+test('savings calculation and zero baseline',()=>{assert.deepEqual(savings([100,100,100,100],[20,20,20,20],8,.7),{baseline:400,optimized:320,saved:80,cost:640,annual:7680,carbon:56,percent:20});assert.equal(savings([0,0,0,0],[20,20,20,20],8,.7).percent,0);assert.equal(savings([100,0,0,0],[20,0,0,0],8,.7,50).optimized,40)});
+test('CSV escaping',()=>assert.equal(csv([['a,b','a"b']]),'"a,b","a""b"'));
